@@ -3,7 +3,7 @@
  * Plugin Name:       ArionPay for Easy Digital Downloads
  * Plugin URI:        https://arionpay.com
  * Description:       Accept Bitcoin, USDT, Litecoin, Ethereum, TRON and more in Easy Digital Downloads. The money goes straight to your own wallet.
- * Version:           1.0.0
+ * Version:           1.0.1
  * Requires at least: 6.0
  * Requires PHP:      7.4
  * Author:            ArionPay
@@ -17,7 +17,7 @@
 
 defined( 'ABSPATH' ) || exit;
 
-define( 'ARIONPAY_EDD_VERSION', '1.0.0' );
+define( 'ARIONPAY_EDD_VERSION', '1.0.1' );
 
 if ( ! class_exists( '\ArionPay\Client', true ) ) {
 	require_once __DIR__ . '/lib/arionpay-php/autoload.php';
@@ -208,6 +208,10 @@ final class ArionPay_EDD {
 	 * @throws \Throwable On API errors.
 	 */
 	public static function invoice_url( $order ) {
+		if ( 'test' === $order->mode && ! edd_is_test_mode() ) {
+			// A test order is paid only with a test invoice, and in live mode a test invoice never completes an order.
+			throw new \RuntimeException( 'order ' . $order->id . ' was placed in test mode and cannot be paid now that the shop is in live mode' );
+		}
 		$amount   = self::amount( $order );
 		$currency = strtoupper( $order->currency );
 		$test     = 'test' === $order->mode;
@@ -345,7 +349,9 @@ final class ArionPay_EDD {
 			self::log( '' === $header && isset( $_SERVER['HTTP_X_SIGNATURE'] ) ? 'Webhook refused: it has the old format. Turn off "old API (v1) compatibility" for this store in ArionPay.' : 'Webhook refused: ' . $e->getMessage() );
 			self::respond( 401, array( 'error' => 'invalid_signature' ) );
 		}
-		if ( \ArionPay\Webhook::isTestEvent( $event ) ) {
+		// "Send test webhook" events (ids evt_test_... and inv_test_...) never touch an order. Not the top-level "test"
+		// flag: since ArionPay 2.0.78 real events of test invoices carry it too, and in test mode those still complete it.
+		if ( 0 === strpos( (string) $event['id'], 'evt_test_' ) || 0 === strpos( (string) ( isset( $event['data']['invoice']['id'] ) ? $event['data']['invoice']['id'] : '' ), 'inv_test_' ) ) {
 			self::log( 'Verified ArionPay test webhook received (' . $event['type'] . ').' );
 			self::respond( 200, array( 'received' => true, 'test_event' => true ) );
 		}
@@ -412,6 +418,12 @@ final class ArionPay_EDD {
 
 			switch ( $event['type'] ) {
 				case 'invoice.paid':
+					if ( ! empty( $invoice['test'] ) && ! edd_is_test_mode() ) {
+						// Anyone can pay a test invoice with pretend money on its checkout page: in live mode it never
+						// completes an order, even one placed while the shop was still in test mode.
+						edd_insert_payment_note( $order_id, self::text( 'ArionPay invoice {id} is a TEST invoice (paid with pretend money, no real payment). This shop is now in live mode, so the order was NOT completed.', $invoice ) );
+						break;
+					}
 					self::on_paid( $order, $invoice );
 					break;
 				case 'invoice.pending':
